@@ -40,7 +40,7 @@ from tkinter import ttk
 
 APP_NAME = "外设电量监视"
 APP_ID = "PeriphBatteryTray"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 AUTOSTART_FLAG = "--autostart"      # 开机自启时带这个参数，用于区分手动/自动
 SUMMARY_MAX_LINES = 4               # 启动通知里最多列几台设备
 
@@ -1293,9 +1293,9 @@ def reload_profiles() -> int:
             continue
         names.add(p.name)
         profs.append(p)
+    profs.sort(key=lambda p: p.file)     # 同等匹配条件按文件名排序
     PROFILES, PROFILE_ERRORS = profs, errors
     if profs:
-        profs.sort(key=lambda p: p.file)     # 展示按文件名排，顺序稳定
         log.info("已加载 %d 个设备配置：%s", len(profs),
                  "、".join("%s(%s)" % (p.name, p.file) for p in profs))
     else:
@@ -1304,14 +1304,16 @@ def reload_profiles() -> int:
 
 
 def match_profile(vid: int, pid: int, usage_page: int, usage: int):
-    """按 VID / PID / 用法匹配已加载的配置，先到先得。"""
+    """优先匹配明确列出 PID 的配置，通用配置只作兜底。"""
+    fallback = None
     for p in PROFILES:
         if p.vid != vid or p.usage_page != usage_page or p.usage != usage:
             continue
-        if p.pids and pid not in p.pids:
-            continue
-        return p
-    return None
+        if pid in p.pids:
+            return p
+        if not p.pids and fallback is None:
+            fallback = p
+    return fallback
 
 
 # ---------------------------------------------------------------- 设备
@@ -1528,6 +1530,10 @@ class ProfileDevice(BaseDevice):
         p = self.p
         self._write(p.payload + b"\x00" * (p.length - len(p.payload)))
         need = max(p.level_index, p.charge_index, len(p.expect) - 1) + 1
+        # 缺少状态字节的短包不能当作在线或关机，继续等待完整回包。
+        condition = p.alive_if or p.offline_if
+        if condition:
+            need = max(need, condition[0] + 1)
 
         def ok(b):
             return len(b) >= need and bytes(b[:len(p.expect)]) == p.expect
@@ -1554,7 +1560,7 @@ class ProfileDevice(BaseDevice):
         p = self.p
         if p.offline_if:
             idx, val = p.offline_if
-            return not (len(r) > idx and int(r[idx]) == val)
+            return len(r) > idx and int(r[idx]) != val
         if not p.alive_if:
             return True
         idx, want = p.alive_if
@@ -1569,7 +1575,8 @@ class ProfileDevice(BaseDevice):
             if r is None:
                 r = self._request()      # 无线链路偶尔丢一包，再试一次
             if r is None:
-                # 接收器还插着但设备关机/断了，这时不该报「已连接」
+                # 两次请求均超时：下轮重新打开接口，避免休眠后一直复用失效句柄。
+                self.close()
                 return Reading(connected=False,
                                error="无响应（设备可能已关机）")
 
@@ -2430,9 +2437,10 @@ class SettingsDialog:
             log.warning("设置保存失败，改动已整体放弃：%s", CFG_PATH)
             return
         # 落盘成功才提交到运行中的配置（原地更新，保持其它持有者的引用有效）
-        cfg.clear()
+        old_threshold = cfg["low_threshold"]
+        old_interval = cfg["interval_sec"]
         cfg.update(cand)
-        self.app.on_config_changed()
+        self.app.on_config_changed(old_threshold, old_interval)
         log.info("设置已保存: 阈值=%s%% 间隔=%ss 设备=%d 项",
                  cand["low_threshold"], cand["interval_sec"], len(settings))
         self.close()
@@ -3480,7 +3488,7 @@ class App:
             else:
                 lines.append("%s：已连接" % nm)
         if not lines:
-            lines.append("未监视任何设备" if self._devices else "正在读取…")
+            lines.append("未监视任何设备" if self._all_infos else "未检测到兼容设备")
         if not have_profiles:
             lines = ["未加载设备配置"]
         tip = "\n".join(lines)
@@ -3654,12 +3662,18 @@ class App:
             ctypes.windll.user32.MessageBoxW(None, "无法打开设置：%s" % e,
                                              APP_NAME, 0x10)
 
-    def on_config_changed(self):
-        self.alert_sent.clear()
+    def on_config_changed(self, old_threshold, old_interval):
         self.rebuild_devices()
-        self.apply(force=True)
         self._need_menu_refresh = True      # 阈值/自定义项可能变了
-        self.check_threshold_now()          # 阈值变了要立刻重新评估
+        if self.cfg["low_threshold"] != old_threshold:
+            self.check_threshold_now()
+        else:
+            self.apply(force=True)
+        if self.cfg["interval_sec"] != old_interval:
+            # 打断旧周期的等待，让轮询线程立即使用新间隔。
+            for dev in list(self._devices):
+                if dev._evt:
+                    dev._evt.set()
 
     def toggle_mute(self):
         """临时停用低电量通知：不弹通知，但托盘照旧闪。只在本次运行有效。"""
@@ -3678,10 +3692,12 @@ class App:
         except Exception:
             log.warning("忽略无效的阈值: %r", value)
             return
+        changed = self.cfg["low_threshold"] != value
         self.cfg["low_threshold"] = value
         if not save_config(self.cfg):
             self._warn_save_failed()
-        self.check_threshold_now()      # 新阈值下已达标的设备立刻提醒
+        if changed:
+            self.check_threshold_now()  # 新阈值下已达标的设备立刻提醒
         self._need_menu_refresh = True  # 打勾项要跟着动
         self._sync_threshold_to_ui(value)
 
@@ -3705,7 +3721,7 @@ class App:
         if dlg is None or self.root is None:
             return
         try:
-            self.root.after(0, lambda: dlg.on_threshold_changed(value))
+            dlg.on_threshold_changed(value)
         except Exception:
             pass
 
@@ -3713,7 +3729,8 @@ class App:
         # 注意：pystray 的 action 只认 0/1/2 个参数，
         # 1 个参数时收到的是 icon，所以这里用工厂函数固定阈值，写足两个形参
         def make(v):
-            return lambda icon, item: self.set_threshold(v)
+            # 与设置窗口的保存操作在同一 Tk 线程串行提交。
+            return lambda icon, item: self.root.after(0, self.set_threshold, v)
 
         # 用「可调用菜单」而不是固定列表：pystray 的 update_menu() 只重建
         # HMENU，静态列表不会重新求值，运行中新加的自定义阈值就不会出现。
@@ -3734,22 +3751,6 @@ class App:
                     radio=True)
 
         return Menu(gen)
-
-    def toggle_autostart(self, icon=None, item=None):
-        want = not self.cfg.get("start_with_windows", False)
-        if not apply_autostart(want):
-            # 注册表写不进去：配置保持原样，别让菜单打着勾却不会自启
-            try:
-                self.root.after(0, lambda: show_error_dialog(
-                    self.root,
-                    "开机自启设置失败（系统拒绝了注册表写入）。\n"
-                    "菜单状态保持原样，请稍后重试。"))
-            except Exception:
-                pass
-            return
-        self.cfg["start_with_windows"] = want
-        if not save_config(self.cfg):
-            self._warn_save_failed()
 
     def self_check(self, icon=None, item=None):
         def work():

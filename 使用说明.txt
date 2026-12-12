@@ -206,7 +206,8 @@
     name               显示名称（软件一律以它为准，内部名称优先）
     kind               mouse / keyboard / generic，决定列表里显示的类型
     match.vid          厂商 ID，十六进制
-    match.pid          可选，限定产品 ID，可写成数组；不写表示同厂商都匹配
+    match.pid          可选，限定产品 ID，可写成数组；优先匹配明确列出当前 PID 的配置，
+                       未指定 PID 的配置作为兜底。VID、用法页和用途仍须匹配。
     match.usage_page   HID 用法页，十六进制
     match.usage        HID 用途，十六进制
     request.payload    要发送的指令（十六进制，空格可省）
