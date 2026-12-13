@@ -19,13 +19,15 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
+    a.binaries,
+    a.datas,
     [],
-    exclude_binaries=True,
+    runtime_tmpdir=r'%LOCALAPPDATA%\PeriphBatteryTray\runtime',
     name='PeriphBattery',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     console=False,
     disable_windowed_traceback=False,
@@ -35,5 +37,3 @@ exe = EXE(
     entitlements_file=None,
     icon=['assets/app.ico'],
 )
-
-coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='PeriphBattery')

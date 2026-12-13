@@ -18,8 +18,8 @@ echo [4/4] 组装便携包...
 python package.py || goto :err
 
 echo.
-echo 完成：dist\PeriphBattery\PeriphBattery.exe
 echo 便携包：dist\PeriphBattery-便携版.zip
+echo 请将便携包完整解压到普通用户目录后运行，低完整性的构建目录可能无法使用托盘。
 pause
 exit /b 0
 

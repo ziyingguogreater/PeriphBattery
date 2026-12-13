@@ -1,4 +1,4 @@
-"""把目录版程序、说明书、AI 提示词和 device 配置打成一个便携包。
+"""把单文件程序、说明书、AI 提示词和 device 配置打成一个便携包。
 
 用法：
     python package.py                       # 生成 dist/PeriphBattery-便携版.zip
@@ -19,7 +19,6 @@ except Exception:
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(ROOT, "dist")
-APP = os.path.join(DIST, "PeriphBattery")
 INNER = "外设电量监视"          # 压缩包内的文件夹名
 
 # 放在包根目录的文件
@@ -31,11 +30,7 @@ TOP_FILES = [
 
 def collect() -> list:
     """返回 [(绝对路径, 压缩包内名字)]。"""
-    items = [(os.path.join(APP, 'PeriphBattery.exe'), 'PeriphBattery.exe')]
-    for folder, _, files in os.walk(os.path.join(APP, '_internal')):
-        for filename in sorted(files):
-            path = os.path.join(folder, filename)
-            items.append((path, os.path.relpath(path, APP).replace(os.sep, '/')))
+    items = [(os.path.join(DIST, 'PeriphBattery.exe'), 'PeriphBattery.exe')]
     for rel in TOP_FILES:
         items.append((os.path.join(ROOT, rel), os.path.basename(rel)))
     for path in sorted(glob.glob(os.path.join(ROOT, "device", "*.json"))):
@@ -48,9 +43,6 @@ def main() -> int:
     out = os.path.join(DIST, out_name)
 
     items = collect()
-    if not any(n.startswith('_internal/') and n.endswith('.dll') for _, n in items):
-        print('缺少目录版运行库，请先执行 pyinstaller --noconfirm PeriphBattery.spec')
-        return 1
     missing = [p for p, _ in items if not os.path.isfile(p)]
     # device 目录为空时单独提示（glob 不会产生缺失项）
     if not any(n.startswith("device/") for _, n in items):
@@ -64,6 +56,11 @@ def main() -> int:
             print("[目录] %s: %s" % (d, sorted(os.listdir(os.path.join(ROOT, d)))))
         return 1
 
+    from PyInstaller.archive.readers import CArchiveReader
+    archive = CArchiveReader(items[0][0])
+    if not any(name.lower().endswith('.dll') for name in archive.toc):
+        print('EXE 未内嵌运行库，请用 PeriphBattery.spec 重新构建单文件版。')
+        return 1
     if os.path.exists(out):
         os.remove(out)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

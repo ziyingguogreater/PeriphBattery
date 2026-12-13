@@ -24,6 +24,7 @@ import logging.handlers
 import threading
 import ctypes
 import uuid
+import hashlib
 import shutil
 import subprocess
 import tempfile
@@ -951,6 +952,32 @@ def _is_live_input(devinst) -> bool:
     return False
 
 
+_CONTAINER_ID = _propkey('8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C', 2)
+
+
+def _container_id(node):
+    kind, raw = _devnode_prop(node, _CONTAINER_ID)
+    if kind == 13 and len(raw) == 16:  # DEVPROP_TYPE_GUID
+        value = uuid.UUID(bytes_le=raw)
+        if value.int and str(value) != '00000000-0000-0000-ffff-ffffffffffff':
+            return value.hex
+    return ''
+
+
+def _hid_container(path):
+    # HIDAPI 的 Windows 路径由设备实例 ID 和接口类 GUID 组成。
+    parts = path.decode('utf-8', 'replace').removeprefix('\\\\?\\').split('#')
+    if len(parts) < 4 or parts[0].upper() != 'HID':
+        return ''
+    node = ctypes.c_uint32()
+    try:
+        if _cfg().CM_Locate_DevNodeW(ctypes.byref(node), '\\'.join(parts[:3]), 0) == 0:
+            return _container_id(node)
+    except OSError:
+        log.debug('无法查询 HID 容器', exc_info=True)
+    return ''
+
+
 def _bt_query() -> list:
     """读取所有「有电量的蓝牙输入设备」；直接用 Win32 接口，不起外部进程。"""
     try:
@@ -983,13 +1010,15 @@ def _bt_query() -> list:
             name = ""
             if ntype == DEVPROP_TYPE_STRING and ndata:
                 name = ndata.decode("utf-16-le", "ignore").split("\x00")[0].strip()
-            addr = iid.split("\\")[1].replace("DEV_", "").replace("Dev_", "")
-            key = "bt:" + addr.lower()[:17]
+            addr = iid.split("\\")[1][4:].lower().replace(':', '').replace('-', '')
+            if not addr:
+                continue
+            key = "bt:" + addr
             if key in seen:
                 continue
             seen.add(key)
             items.append({"key": key, "name": name or "蓝牙设备",
-                          "level": level, "id": iid})
+                          "level": level, "id": iid, "container": _container_id(devinst)})
     return items
 
 
@@ -1343,45 +1372,72 @@ class DeviceInfo:
     usage_page: int
     usage: int
     profile: Optional[Profile] = None
+    legacy_key: str = ''
 
 
-def scan_devices() -> list:
-    """枚举所有能匹配到配置文件的设备；同一物理设备只取一个接口。"""
+def _identity_token(value):
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()[:24]
+
+
+def _hid_infos(rows, duplicate_serials):
+    candidates = []
+    paths, containers, serials = set(), set(), set()
+    counts = {}
+    for d in rows:
+        vid, pid = int(d.get('vendor_id') or 0), int(d.get('product_id') or 0)
+        up, usage = d.get('usage_page'), d.get('usage')
+        profile = match_profile(vid, pid, up, usage)
+        path = d.get('path')
+        if not profile or not path or path.lower() in paths:
+            continue
+        paths.add(path.lower())
+        base = '%04x:%04x' % (vid, pid)
+        container = _hid_container(path)
+        if container:
+            containers.add(container)
+        serial = (d.get('serial_number') or '').strip().casefold()
+        if serial in ('unknown', 'none', 'n/a') or not serial.strip('0'):
+            serial = ''
+        serial_key = base + '@s' + _identity_token(serial) if serial else ''
+        if serial_key:
+            if serial_key in serials:
+                duplicate_serials.add(serial_key)
+            serials.add(serial_key)
+        counts[base] = counts.get(base, 0) + 1
+        legacy = base if counts[base] == 1 else f'{base}#{counts[base]}'
+        candidates.append((base, serial_key, container, DeviceInfo(
+            '', profile.kind, vid, pid, path, d.get('product_string') or '',
+            up, usage, profile, legacy)))
     found = {}
+    for base, serial, container, info in candidates:
+        if serial and serial not in duplicate_serials:
+            info.key = serial
+        elif container:
+            info.key = base + '@c' + _identity_token(container)
+        else:
+            info.key = base + '@p' + hashlib.sha256(info.path.lower()).hexdigest()[:24]
+        old = found.get(info.key)
+        if old is None or info.path.lower() < old.path.lower():
+            found[info.key] = info
+    return found, containers
+
+
+def scan_devices(duplicate_serials=None) -> list:
+    """枚举所有能匹配到配置文件的设备；同一物理设备只取一个接口。"""
     try:
-        for d in hid.enumerate():
-            vid = int(d.get("vendor_id") or 0)
-            pid = int(d.get("product_id") or 0)
-            up = d.get("usage_page")
-            u = d.get("usage")
-            prof = match_profile(vid, pid, up, u)
-            if prof is None:
-                continue
-            key = "%04x:%04x" % (vid, pid)
-            if key in found:
-                # 同型号插了两台（VID/PID 一样）：给后来的一台加序号，
-                # 否则第二台会被当成重复直接丢掉
-                n = 2
-                while "%s#%d" % (key, n) in found:
-                    n += 1
-                key = "%s#%d" % (key, n)
-            found[key] = DeviceInfo(
-                key=key, kind=prof.kind, vid=vid, pid=pid,
-                path=d["path"], product=d.get("product_string") or "",
-                usage_page=up, usage=u, profile=prof,
-            )
+        found, containers = _hid_infos(hid.enumerate(), duplicate_serials if duplicate_serials is not None else set())
     except Exception as e:
         log.warning("枚举设备失败: %s", e)
+        found, containers = {}, set()
 
     # 蓝牙输入设备：系统能给出电量就算有效，不看配置文件
     try:
-        hid_names = {(d.product or "").strip().lower()
-                     for d in found.values() if d.product}
-        for it in bt_snapshot(blocking=True):   # 查询只有几毫秒，过期就顺手刷新
-            if it["key"] in found:
+        for it in sorted(bt_snapshot(blocking=True), key=lambda row: row['key']):
+            container = it.get('container')
+            if it['key'] in found or (container and container in containers):
                 continue
-            if it["name"].strip().lower() in hid_names:
-                continue        # 同一个设备已经通过 USB / 2.4G 在监视了
+            if container:
+                containers.add(container)
             found[it["key"]] = DeviceInfo(
                 key=it["key"], kind="bt", vid=0, pid=0, path=b"",
                 product=it["name"], usage_page=0, usage=0, profile=None)
@@ -1449,6 +1505,9 @@ class BaseDevice:
     # --- 打开 / 关闭 ---
     def open(self) -> bool:
         self.close()
+        if self.retired:
+            return False
+        dev = None
         try:
             dev = hid.device()
             dev.open_path(self.info.path)
@@ -1457,33 +1516,13 @@ class BaseDevice:
             return True
         except Exception as e:
             log.debug("[%s] open_path 失败: %s", self.key, e)
-
-        # 路径失效（换 USB 口）时重新枚举一次。必须连 PID 一起比对：
-        # 同一厂商的两款设备可能共用 usage_page/usage，只按 VID 找会打开
-        # 另一台设备，然后把本配置的指令发过去。
-        cands = [d for d in hid.enumerate(self.info.vid)
-                 if int(d.get("product_id") or 0) == self.info.pid
-                 and d.get("usage_page") == self.info.usage_page
-                 and d.get("usage") == self.info.usage]
-        if len(cands) > 1:
-            # 同型号两台都插着：VID/PID/用法完全一样，没法判断哪一台才是
-            # 原来那个。随便打开一个就等于把指令发给另一台设备（串台），
-            # 宁可报未连接——连续失败会触发重建，届时按新枚举结果建对象。
-            log.warning("[%s] 找到 %d 个同型号接口，无法唯一定位，暂不重连",
-                        self.key, len(cands))
+            # 仅由设备表按身份重新绑定。唯一剩下的同型号接口也可能属于另一台。
+            if dev is not None:
+                try:
+                    dev.close()
+                except Exception:
+                    log.debug("清理未完成初始化的句柄失败", exc_info=True)
             return False
-        for d in cands:
-            try:
-                dev = hid.device()
-                dev.open_path(d["path"])
-                dev.set_nonblocking(1)
-                self.dev = dev
-                self.info.path = d["path"]
-                log.info("[%s] 重新定位接口成功", self.key)
-                return True
-            except Exception:
-                continue
-        return False
 
     def close(self):
         with self._io_lock:      # 与读写互斥，别把别人正在用的句柄关掉
@@ -1496,7 +1535,10 @@ class BaseDevice:
 
     # --- 通信 ---
     def _write(self, payload: bytes):
-        self.dev.write(b"\x00" + payload)
+        report = b"\x00" + payload
+        written = self.dev.write(report)
+        if isinstance(written, int) and written < len(report):
+            raise OSError(f'HID 写入不完整 ({written}/{len(report)})')
 
     def _read_match(self, match: Callable[[list], bool], timeout=1.2):
         deadline = time.time() + timeout
@@ -1514,6 +1556,8 @@ class BaseDevice:
 
     def poll_forced(self) -> Reading:
         with self._io_lock:         # 与自检等其它调用方互斥
+            if self.retired:
+                return Reading(error="设备已移除")
             rd = self.poll()
         if rd.connected:
             if self.force_mode == "wired":
@@ -2937,19 +2981,47 @@ class ProfilesDialog:
 
 # ---------------------------------------------------------------- 托盘主程序
 
+def low_integrity_process():
+    """只查询当前进程的完整性；查询失败时保留一般错误提示。"""
+    api = ctypes.windll.advapi32
+    label = ctypes.create_string_buffer(256)
+    size = ctypes.c_ulong()
+    # Windows 10+ GetCurrentProcessToken() 伪句柄；TokenIntegrityLevel = 25。
+    if not api.GetTokenInformation(ctypes.c_void_p(-4), 25, label, len(label), ctypes.byref(size)):
+        return False
+    sid = ctypes.c_void_p.from_buffer(label)
+    rid = api.GetSidSubAuthority
+    rid.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    rid.restype = ctypes.POINTER(ctypes.c_ulong)
+    return rid(sid, 0)[0] < 0x2000
+
+
 class TrayIcon(pystray.Icon):
+    on_lost = None
+
     def _show(self):
         # pystray 默认忽略 NIM_ADD 的返回值，不能用 visible 判断是否成功。
         self._assert_icon_handle()
         w = tray_win32
         data = w.NOTIFYICONDATAW(
-            cbSize=ctypes.sizeof(w.NOTIFYICONDATAW), hWnd=self._hwnd, hID=id(self),
+            cbSize=ctypes.sizeof(w.NOTIFYICONDATAW), hWnd=self._hwnd, uID=0,
             uFlags=w.NIF_MESSAGE | w.NIF_ICON | w.NIF_TIP,
             uCallbackMessage=w.WM_NOTIFY, hIcon=self._icon_handle, szTip=self.title[:127])
+        ctypes.windll.kernel32.SetLastError(0)
         if not w.Shell_NotifyIcon(w.NIM_ADD, data):
-            if self.visible:  # Explorer 重启时由 Win32 消息回调调用，不能向外抛异常。
-                log.warning("任务栏重建后未能恢复托盘图标")
+            err = ctypes.GetLastError()
+            # 重复的任务栏消息可能让已有图标拒绝 ADD。
+            if w.Shell_NotifyIcon(w.NIM_MODIFY, data):
                 return
+            if self.visible:
+                # pystray 的 visible=True 会跳过已显示的图标；重试前先同步状态。
+                self._visible = False
+                log.warning("托盘图标恢复失败（错误码 %s），切换到备用窗口", err)
+                if self.on_lost:
+                    self.on_lost()
+                return
+            if err:
+                raise ctypes.WinError(err)
             raise OSError("Windows 未接受托盘图标")
         log.info("托盘图标已注册")
 
@@ -2970,6 +3042,7 @@ class App:
         self.cfg = CFG
         self.root = None
         self.icon = None
+        self._tray_fallback = None
         self.settings_dialog = None
         self.profiles_dialog = None
 
@@ -3027,8 +3100,39 @@ class App:
 
     # --- 设备表 ---
     def rescan_devices(self):
-        self._all_infos = scan_devices()
-        return self._all_infos
+        with self._rebuild_lock:
+            known = self.cfg.get('duplicate_serials', [])
+            duplicates = {s for s in known if isinstance(s, str)} if isinstance(known, list) else set()
+            infos = scan_devices(duplicates)
+            settings = self.cfg.setdefault('device_settings', {})
+            changed = False
+            if duplicates and sorted(duplicates) != known:
+                self.cfg['duplicate_serials'] = sorted(duplicates)
+                changed = True
+            old_paths = {d.path: d.key for d in self._all_infos if d.key in duplicates}
+            pending = {}
+            for info in infos:
+                if info.legacy_key in settings:
+                    pending.setdefault(info.legacy_key.split('#')[0], []).append(info.legacy_key)
+            for info in infos:
+                # 旧编号仅消费一次。发现序列号冲突时，只继承同一路径原有的设置。
+                if not info.legacy_key or info.key in settings:
+                    continue
+                old = old_paths.get(info.path, info.legacy_key)
+                if old not in settings:
+                    # 部分设备已迁移，枚举顺序又改变时，将剩余的唯一旧编号配给未绑定设备。
+                    base = info.legacy_key.split('#')[0]
+                    remaining = [k for k in pending.get(base, []) if k in settings]
+                    unbound = [d for d in infos if d.legacy_key.split('#')[0] == base and d.key not in settings]
+                    if len(remaining) == len(unbound) == 1:
+                        old = remaining[0]
+                if old in settings:
+                    settings[info.key] = settings.pop(old)
+                    changed = True
+            if changed and not save_config(self.cfg):
+                log.warning('设备身份迁移仅在本次运行中生效')
+            self._all_infos = infos
+            return infos
 
     def reload_devices(self):
         """重新读取 device 目录并重建设备表，返回这次新增的设备。"""
@@ -3100,41 +3204,18 @@ class App:
             if st.get("enabled", True):
                 wanted[info.key] = (info, st.get("mode", "auto"))
 
-        for dev in list(self._devices):
-            if dev.key not in wanted:
-                dev.retired = True
-                if dev._evt:
-                    dev._evt.set()
-                # 句柄交给工作线程退出时自己关，避免在读写中途被关掉
-
-        keep = [d for d in self._devices if not d.retired]
-        existing = {d.key: d for d in keep}
+        existing = {d.key: d for d in self._devices}
+        keep = []
         new_devs = []
-        restart = []
         for key, (info, mode) in wanted.items():
             dev = existing.get(key)
-            if dev is not None:
-                # 同 key 且连接方式没变 → 直接复用旧对象，这里**不**核对路径。
-                # 同型号两台设备换插后 #n 序号可能互换、也可能指向另一个接口，
-                # 这是 README「已知限制」里同一处问题：要根治得用序列号 /
-                # Container ID 建立稳定身份，并把「物理设备」与「接口」分开。
-                # 在此之前宁可不猜——复用旧对象的 open() 会按 VID+PID+usage
-                # 重新定位，路径变了也能自愈。
-                if dev.force_mode == mode:
-                    t = getattr(dev, "_thread", None)
-                    if t is not None and not t.is_alive():
-                        # 线程意外退出（异常、系统休眠等）→ 重新拉起，否则这台设备
-                        # 会一直停在旧读数上，不会再刷新
-                        log.warning("[%s] 轮询线程已退出，重新启动", dev.name())
-                        restart.append(dev)
-                    continue
-                # 连接方式（auto/wired/wireless）只在构造时生效，
-                # 配置改了必须重建，否则旧对象还按老方式解析
-                dev.retired = True
-                if dev._evt:
-                    dev._evt.set()
-                keep.remove(dev)
-                log.info("[%s] 连接方式改为 %s，重建监视", dev.name(), mode)
+            if (dev is not None and not dev.retired and dev.force_mode == mode
+                    and dev.info.path == info.path and dev.info.product == info.product
+                    and dev.info.profile == info.profile
+                    and (dev._thread is None or dev._thread.is_alive())):
+                keep.append(dev)
+                existing.pop(key)
+                continue
             dev = make_device(info, mode)
             keep.append(dev)
             new_devs.append(dev)
@@ -3143,19 +3224,17 @@ class App:
         # 必须先发布设备表、再启动线程：工作线程提交读数时要靠 _devices
         # 判断自己是否仍然有效，先启动后发布会让跑得快的设备（例如蓝牙
         # 命中缓存）在首轮就误判「已被替换」，读数和通知全被丢掉
-        self._devices = keep
-        for dev in restart:
-            self._start_worker(dev)
+        with self.lock:
+            for dev in existing.values():
+                dev.retired = True
+                self.readings.pop(dev.key, None)
+                if dev._evt:
+                    dev._evt.set()
+            self._devices = keep
         for dev in new_devs:
             self._start_worker(dev)
         if len(keep) != prev_count:
             self._refresh_menu()
-
-        with self.lock:
-            valid = {d.key for d in keep}
-            for k in list(self.readings):
-                if k not in valid:
-                    self.readings.pop(k, None)
 
     # --- 轮询 ---
     def _start_worker(self, dev: BaseDevice):
@@ -3166,18 +3245,18 @@ class App:
         t.start()
 
     def _worker(self, dev: BaseDevice, evt: threading.Event):
-        while not self.stop_evt.is_set() and not dev.retired:
-            try:
-                self._poll_once(dev, evt)
-            except Exception:
-                # 关键：整轮都要兜住。异常一旦冒出去，这个线程就没了，
-                # 设备会永远停在旧状态（开机启动时最容易踩到）。
-                log.exception("[%s] 轮询循环异常，1 秒后继续", dev.name())
-                time.sleep(1.0)
-
-        # 句柄由这里关：此时本线程不再读它，不会和别的线程抢同一个设备
-        dev.close()
-        log.info("[%s] 轮询线程退出", dev.name())
+        try:
+            while not self.stop_evt.is_set() and not dev.retired:
+                try:
+                    self._poll_once(dev, evt)
+                except Exception:
+                    log.exception("[%s] 轮询异常，重置句柄后重试", dev.name())
+                    dev.close()
+                    evt.wait(1.0)
+                    evt.clear()
+        finally:
+            dev.close()
+            log.info("[%s] 轮询线程退出", dev.name())
 
     def _is_current(self, dev: BaseDevice) -> bool:
         """dev 是否仍是当前有效的设备对象（未被取消监视、也没被替换）。"""
@@ -3188,6 +3267,7 @@ class App:
             rd = dev.poll_forced()
         except Exception as e:
             log.exception("轮询异常 %s", e)
+            dev.close()
             rd = Reading(connected=False, error=str(e))
 
         with self.lock:
@@ -3932,29 +4012,41 @@ class App:
             MenuItem("退出", lambda i, it: self.quit()),
         )
         _sz0 = tray_icon_size()
+        def fallback():
+            if not self.stop_evt.is_set():
+                self.root.after(0, self._show_tray_fallback)
+
         def setup(icon):
             try:
                 icon.visible = True
             except Exception:
                 log.warning("托盘图标暂不可用，显示备用窗口", exc_info=True)
-                self.root.after(0, self._show_tray_fallback)
+                fallback()
 
         try:
             self.icon = TrayIcon(
                 APP_ID, app_icon_image(_sz0) or icon_offline(_sz0), APP_NAME, menu)
+            self.icon.on_lost = fallback
             self.icon.run(setup=setup)
         except Exception:
             log.exception("托盘启动失败")
             self.icon = None
-            self.root.after(0, self._show_tray_fallback)
+            fallback()
 
     def _show_tray_fallback(self):
-        if self.stop_evt.is_set():
+        if self.stop_evt.is_set() or self._tray_fallback is not None:
             return
-        win = tk.Toplevel(self.root)
+        if self.icon is not None and self.icon.visible:
+            return
+        win = self._tray_fallback = tk.Toplevel(self.root)
         win.title(APP_NAME)
         win.protocol("WM_DELETE_WINDOW", self.quit)
-        tk.Label(win, text="暂时无法显示托盘图标，电量监视仍在运行。", padx=20, pady=16).pack()
+        message = "暂时无法显示托盘图标，电量监视仍在运行。"
+        if low_integrity_process():
+            log.warning("当前进程为低完整性，Windows 可能阻止访问任务栏：%s", sys.executable)
+            message = ("当前程序以低完整性运行，无法显示托盘图标。\n"
+                       "请退出后，将便携包完整解压到桌面新文件夹再启动。")
+        tk.Label(win, text=message, padx=20, pady=16).pack()
         tk.Button(win, text="设置", command=self._show_settings).pack(side="left", padx=12, pady=10)
         tk.Button(win, text="退出", command=self.quit).pack(side="right", padx=12)
         log.info("已打开托盘备用窗口")
@@ -3962,10 +4054,13 @@ class App:
             return
 
         def retry():
+            if self.stop_evt.is_set() or self.icon is None or self._tray_fallback is not win:
+                return True  # 不再安排重试
             try:
                 self.icon.visible = True
             except Exception:
                 return False
+            self._tray_fallback = None
             win.destroy()
             return True
 
@@ -4015,42 +4110,34 @@ def single_instance() -> bool:
     """同一时间只允许一个实例：同一个程序放到哪个目录都算同一个。
 
     用命名互斥体判断，进程活着就一直持有；第二个实例会拿到
-    ERROR_ALREADY_EXISTS，直接返回 False。"""
+    ERROR_ALREADY_EXISTS，直接返回 False。检查失败时抛出异常，不能当作首个实例。"""
     global _mutex_handle
-    try:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        # 不声明 restype 时 ctypes 按 c_int 返回，64 位下句柄会被截断
-        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int,
-                                     ctypes.c_wchar_p]
-        k32.CreateMutexW.restype = ctypes.c_void_p
-        k32.CloseHandle.argtypes = [ctypes.c_void_p]
-        k32.CloseHandle.restype = ctypes.c_int
-        handle = k32.CreateMutexW(None, False, "Local\\%s" % APP_ID)
-        err = ctypes.get_last_error()
-        if not handle:
-            return True                 # 连句柄都建不出来，就别拦着用户了
-        if err == 183:                  # ERROR_ALREADY_EXISTS
-            try:
-                k32.CloseHandle(handle)
-            except Exception:
-                pass
-            return False
-        _mutex_handle = handle          # 进程存活期间一直持有
-        return True
-    except Exception:
-        return True
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    ctypes.set_last_error(0)
+    handle = k32.CreateMutexW(None, False, "Local\\%s" % APP_ID)
+    err = ctypes.get_last_error()
+    if not handle:
+        raise ctypes.WinError(err)
+    if err == 183:  # ERROR_ALREADY_EXISTS
+        k32.CloseHandle(handle)
+        return False
+    _mutex_handle = handle  # 进程存活期间一直持有
+    return True
 
 
-def show_startup_error() -> None:
-    """第二个实例启动失败时的提示（置于最前，免得被别的窗口挡住）。"""
+def show_startup_error(message="外设电量监视已在运行，请查看系统托盘或备用窗口。") -> None:
+    """将启动失败提示置于最前。"""
     try:
         mb = ctypes.windll.user32.MessageBoxW
         mb.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
                        ctypes.c_wchar_p, ctypes.c_uint]
         mb.restype = ctypes.c_int
         # MB_SETFOREGROUND | MB_TOPMOST | MB_ICONWARNING
-        mb(None, "已经有一个实例正在运行，请检查系统托盘或任务管理器",
-           "启动失败", 0x00010000 | 0x00040000 | 0x30)
+        mb(None, message, "启动失败", 0x00010000 | 0x00040000 | 0x30)
     except Exception as e:
         log.warning("单实例提示弹窗失败: %s", e)
 
@@ -4059,8 +4146,14 @@ def main():
     global CFG
     enable_dpi_awareness()          # 只为让提示框清晰，不改任何状态
     # 绝对优先：已有实例就直接提示退出，不写配置、不建托盘、不加载设备
-    if not single_instance():
-        log.info("已有实例在运行，已提示并退出")
+    try:
+        first = single_instance()
+    except Exception as exc:
+        log.exception("单实例检查失败，取消本次启动")
+        show_startup_error(f"无法确认外设电量监视是否已在运行，本次启动已取消。\n\n{exc}")
+        return
+    if not first:
+        log.info("已有实例在运行，取消本次启动（PID=%s）", os.getpid())
         show_startup_error()
         return
     # 到这里才读配置：损坏时的弹窗/重置只会发生在真正的首个实例里
