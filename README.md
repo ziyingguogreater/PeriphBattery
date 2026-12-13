@@ -30,7 +30,8 @@ Windows 托盘小工具：常驻后台读取鼠标 / 键盘的剩余电量，鼠
 
 ### 直接使用（推荐）
 
-到 [Releases](../../releases) 下载 `PeriphBattery-便携版.zip`，解压后双击 `PeriphBattery.exe`。
+到 [Releases](../../releases) 下载便携版 ZIP，完整解压后双击 `PeriphBattery.exe`。
+请保留同目录的 `_internal` 运行库和 `device` 配置文件夹。目录版启动时无需向系统临时目录解压程序。
 没有依赖、不用安装，放在任意目录都行。
 
 > 首次启动如果收不到通知，点托盘图标按提示打开「通知和操作」里的开关。
@@ -49,9 +50,10 @@ python app.py
 ```bash
 pip install pyinstaller
 pyinstaller --noconfirm PeriphBattery.spec
+python package.py
 ```
 
-或者直接双击 `build.bat`，产物在 `dist\PeriphBattery.exe`。
+或者直接双击 `build.bat`，完整便携包在 `dist\PeriphBattery-便携版.zip`。
 
 ## 设备配置
 
@@ -115,6 +117,8 @@ build.bat              一键打包脚本
 ## 更新日志
 
 ### v1.0.9
+
+- 改用目录版，避免单文件启动时创建临时目录失败。托盘图标注册失败时显示备用窗口并自动重试。
 
 - 优先匹配指定 PID 的设备配置，忽略缺少在线或离线状态字节的短回包。
 - 两次请求均超时后，下一轮重新打开 HID 接口。

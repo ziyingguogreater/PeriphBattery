@@ -18,7 +18,7 @@ echo [4/4] 组装便携包...
 python package.py || goto :err
 
 echo.
-echo 完成：dist\PeriphBattery.exe
+echo 完成：dist\PeriphBattery\PeriphBattery.exe
 echo 便携包：dist\PeriphBattery-便携版.zip
 pause
 exit /b 0

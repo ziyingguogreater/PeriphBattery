@@ -7,3 +7,4 @@ dist/
 config.json
 app.log
 app.log.*
+runtime-cache/

@@ -55,6 +55,24 @@ class HidTests(unittest.TestCase):
         hid_device.return_value.open_path.assert_called_once_with(b'test')
 
 
+class TrayTests(unittest.TestCase):
+    @patch.object(app.tray_win32, 'Shell_NotifyIcon', side_effect=[False, True])
+    def test_rejected_icon_can_be_retried(self, notify):
+        icon = Mock(_hwnd=1, _icon_handle=1, title='test', visible=False)
+        with self.assertRaises(OSError):
+            app.TrayIcon._show(icon)
+        app.TrayIcon._show(icon)
+        self.assertEqual(notify.call_count, 2)
+
+    @patch.object(app.tray_win32, 'CreateWindowEx', return_value=42)
+    @patch.object(app.tray_win32, 'ChangeWindowMessageFilterEx', side_effect=PermissionError)
+    def test_optional_filter_denied_keeps_window(self, change_filter, create):
+        self.assertEqual(app.TrayIcon._create_window(Mock(), 1), 42)
+        create.side_effect = PermissionError
+        with self.assertRaises(PermissionError):
+            app.TrayIcon._create_window(Mock(), 1)
+
+
 class SettingsTests(unittest.TestCase):
     def setUp(self):
         # Skip Windows registration, device discovery and UI initialization.

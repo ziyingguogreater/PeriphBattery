@@ -26,6 +26,8 @@ import ctypes
 import uuid
 import shutil
 import subprocess
+import tempfile
+from functools import lru_cache
 from dataclasses import dataclass
 from typing import Optional, Callable
 
@@ -33,6 +35,7 @@ import hid
 from PIL import Image, ImageDraw
 import pystray
 from pystray import Menu, MenuItem
+from pystray._util import win32 as tray_win32
 
 import tkinter as tk
 import tkinter.font as tkfont
@@ -55,10 +58,21 @@ def app_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+@lru_cache(maxsize=1)
 def data_dir() -> str:
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
     p = os.path.join(base, APP_ID)
-    os.makedirs(p, exist_ok=True)
+    try:
+        os.makedirs(p, exist_ok=True)
+        # 已存在的目录也可能没有写权限。
+        probe = os.path.join(p, uuid.uuid4().hex + '.tmp')
+        with open(probe, 'xb'):
+            pass
+        os.remove(probe)
+    except OSError as e:
+        log.warning("用户数据目录不可写，改用程序目录下的缓存：%s", e)
+        p = os.path.join(app_dir(), "runtime-cache")
+        os.makedirs(p, exist_ok=True)
     return p
 
 
@@ -2923,6 +2937,34 @@ class ProfilesDialog:
 
 # ---------------------------------------------------------------- 托盘主程序
 
+class TrayIcon(pystray.Icon):
+    def _show(self):
+        # pystray 默认忽略 NIM_ADD 的返回值，不能用 visible 判断是否成功。
+        self._assert_icon_handle()
+        w = tray_win32
+        data = w.NOTIFYICONDATAW(
+            cbSize=ctypes.sizeof(w.NOTIFYICONDATAW), hWnd=self._hwnd, hID=id(self),
+            uFlags=w.NIF_MESSAGE | w.NIF_ICON | w.NIF_TIP,
+            uCallbackMessage=w.WM_NOTIFY, hIcon=self._icon_handle, szTip=self.title[:127])
+        if not w.Shell_NotifyIcon(w.NIM_ADD, data):
+            if self.visible:  # Explorer 重启时由 Win32 消息回调调用，不能向外抛异常。
+                log.warning("任务栏重建后未能恢复托盘图标")
+                return
+            raise OSError("Windows 未接受托盘图标")
+        log.info("托盘图标已注册")
+
+    def _create_window(self, atom):
+        # pystray 0.19.5 把权限可选的任务栏重建消息注册也视作窗口创建失败。
+        w = tray_win32
+        hwnd = w.CreateWindowEx(0, atom, None, w.WS_POPUP, 0, 0, 0, 0,
+                                0, None, w.GetModuleHandle(None), None)
+        try:
+            w.ChangeWindowMessageFilterEx(hwnd, w.WM_TASKBARCREATED, w.MSGFLT_ALLOW, None)
+        except PermissionError:
+            log.warning("系统拒绝设置任务栏重建消息过滤器，使用默认消息规则")
+        return hwnd
+
+
 class App:
     def __init__(self):
         self.cfg = CFG
@@ -3824,6 +3866,8 @@ class App:
 
     # --- 启动 ---
     def run(self):
+        # pystray 也会用临时文件加载 ICO，不依赖系统 TEMP。
+        tempfile.tempdir = data_dir()
         self.root = tk.Tk()
         self.root.withdraw()
         try:
@@ -3888,12 +3932,49 @@ class App:
             MenuItem("退出", lambda i, it: self.quit()),
         )
         _sz0 = tray_icon_size()
-        self.icon = pystray.Icon(
-            APP_ID, app_icon_image(_sz0) or icon_offline(_sz0), APP_NAME, menu)
+        def setup(icon):
+            try:
+                icon.visible = True
+            except Exception:
+                log.warning("托盘图标暂不可用，显示备用窗口", exc_info=True)
+                self.root.after(0, self._show_tray_fallback)
+
         try:
-            self.icon.run()
+            self.icon = TrayIcon(
+                APP_ID, app_icon_image(_sz0) or icon_offline(_sz0), APP_NAME, menu)
+            self.icon.run(setup=setup)
         except Exception:
             log.exception("托盘启动失败")
+            self.icon = None
+            self.root.after(0, self._show_tray_fallback)
+
+    def _show_tray_fallback(self):
+        if self.stop_evt.is_set():
+            return
+        win = tk.Toplevel(self.root)
+        win.title(APP_NAME)
+        win.protocol("WM_DELETE_WINDOW", self.quit)
+        tk.Label(win, text="暂时无法显示托盘图标，电量监视仍在运行。", padx=20, pady=16).pack()
+        tk.Button(win, text="设置", command=self._show_settings).pack(side="left", padx=12, pady=10)
+        tk.Button(win, text="退出", command=self.quit).pack(side="right", padx=12)
+        log.info("已打开托盘备用窗口")
+        if self.icon is None:
+            return
+
+        def retry():
+            try:
+                self.icon.visible = True
+            except Exception:
+                return False
+            win.destroy()
+            return True
+
+        def retry_later():
+            if not retry():
+                win.after(10000, retry_later)
+
+        tk.Button(win, text="重试托盘", command=retry).pack(side="left", padx=12)
+        win.after(5000, retry_later)
 
 
 # ---------------------------------------------------------------- 自启动
